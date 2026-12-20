@@ -1184,8 +1184,13 @@ class Curl(FileOpener):
             )
 
         self.curl.setopt(self.curl.FOLLOWLOCATION, self.follow_http_redirect)
-        self.curl.setopt(self.curl.CONNECTTIMEOUT, self.connect_timeout)
-        self.curl.setopt(self.curl.TIMEOUT, self.timeout)
+        # setopt() with None is an unsetopt(), which pycurl rejects for
+        # these options; a None timeout means "use libcurl's default", so
+        # only set them when a real value is configured.
+        if self.connect_timeout is not None:
+            self.curl.setopt(self.curl.CONNECTTIMEOUT, self.connect_timeout)
+        if self.timeout is not None:
+            self.curl.setopt(self.curl.TIMEOUT, self.timeout)
         self.curl.setopt(self.curl.TCP_KEEPALIVE, 1)
         self.curl.setopt(self.curl.TCP_KEEPIDLE, 2)
         self.curl.setopt(self.curl.SSL_ENABLE_ALPN, self.alpn)
