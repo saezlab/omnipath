@@ -1562,6 +1562,28 @@ urls = {
         'complex': 'https://rescued.omnipathdb.org/cellinker/%s-complex.csv',
         'smol': 'https://rescued.omnipathdb.org/cellinker/%s-sMOL.txt',
     },
+    'cellphonedb_data': {
+        'label': 'CellPhoneDB curated data (ventolab), incl. metabolite systems',
+        'interactions': 'https://raw.githubusercontent.com/ventolab/'
+            'cellphonedb-data/master/data/interaction_input.csv',
+        'complexes': 'https://raw.githubusercontent.com/ventolab/'
+            'cellphonedb-data/master/data/complex_input.csv',
+        'proteins': 'https://raw.githubusercontent.com/ventolab/'
+            'cellphonedb-data/master/data/protein_input.csv',
+    },
+    'mebocost': {
+        'label': 'MEBOCOST metabolite-sensor interactions',
+        'human': 'https://raw.githubusercontent.com/kaifuchenlab/MEBOCOST/'
+            'main/data/mebocost_db/human/human_met_sensor_update_Oct21_2025.tsv',
+        'mouse': 'https://raw.githubusercontent.com/kaifuchenlab/MEBOCOST/'
+            'main/data/mebocost_db/mouse/mouse_met_sensor_update_Oct21_2025.tsv',
+    },
+    'metachatdb': {
+        'label': 'MetaChatDB literature-supported metabolite-sensor pairs',
+        'tsv': 'https://raw.githubusercontent.com/SonghaoLuo/MetaChat/'
+            'refs/heads/main/metachat/preprocessing/_data/MetaChatDB/'
+            'MetaChatDB_%s.tsv',
+    },
     'pubchem': {
         'label': 'NCBI database of bioactive compounds, substances and '
             'assays',

@@ -25,13 +25,37 @@ import csv
 import collections
 import itertools
 
+import importlib as _importlib
+
 import omnipath_resources.share.curl as curl
 import omnipath_resources.resources.urls as urls
-import omnipath_resources.utils.mapping as mapping
-import omnipath_resources.internals.intera as intera
 import omnipath_resources.share.common as common
 import omnipath_resources.share.session as session
-import omnipath_resources.inputs.uniprot_db as uniprot_db
+
+
+class _LazyModule:
+    """Defer a heavy import until first attribute access.
+
+    Importing `omnipath_resources.utils.mapping` / `inputs.uniprot_db` at
+    module load pulls in `omnipath_resources.utils.taxonomy`, which runs
+    fragile live downloads at import time. The metabolite-interaction
+    functions below need none of these; the legacy annotation/complex
+    functions trigger the real import on first use.
+    """
+
+    def __init__(self, name):
+        self.__dict__['_name'] = name
+        self.__dict__['_module'] = None
+
+    def __getattr__(self, attr):
+        if self.__dict__['_module'] is None:
+            self.__dict__['_module'] = _importlib.import_module(self.__dict__['_name'])
+        return getattr(self.__dict__['_module'], attr)
+
+
+mapping = _LazyModule('omnipath_resources.utils.mapping')
+intera = _LazyModule('omnipath_resources.internals.intera')
+uniprot_db = _LazyModule('omnipath_resources.inputs.uniprot_db')
 
 _logger = session.Logger(name = 'cellphonedb_input')
 _log = _logger._log
@@ -364,3 +388,232 @@ def cellphonedb_complexes():
         complexes[key] = cplex
 
     return complexes
+
+
+# ---------------------------------------------------------------------------
+# Non-peptidic (metabolite) ligand interactions
+#
+# The curated ventolab/cellphonedb-data distribution encodes metabolite
+# ligands as synthetic "systems" in `partner_a`, e.g.
+# `Adenosine_byNT5E_and_SLC29A1`: the metabolite (`Adenosine`) and the
+# producing-cell machinery (`NT5E`, `SLC29A1`). Lightweight port of the
+# metabolite half of `omnipath_resources.inputs_v2.cellphonedb` -- no
+# biolink/omnipath_core schema machinery. Receptor vs. transporter is taken
+# from CellPhoneDB's own `protein_input.csv` curation.
+# ---------------------------------------------------------------------------
+
+_CPDB_SYNTHETIC_RE = re.compile(r'^(.+?)_by([A-Za-z0-9_]+)$')
+_CPDB_CHEBI_RE = re.compile(r'^CHEBI:\d+$')
+_CPDB_UNIPROT_RE = re.compile(
+    r'^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|'
+    r'[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\d+)?(?:-PRO_\d+)?$'
+)
+# ChEBI terms of metabolite systems whose `secreted_desc` carries no term,
+# resolved by name/synonym in ChEBI (ported from inputs_v2.cellphonedb).
+_CPDB_METABOLITE_CHEBI = {
+    '5-HT': 'CHEBI:28790',
+    'Acetylcholine': 'CHEBI:15355',
+    'Adenosine': 'CHEBI:16335',
+    'Adrenaline': 'CHEBI:28918',
+    'b-PEA': 'CHEBI:18397',
+    'DHEAsulfate': 'CHEBI:16814',
+    'Dehydroepiandrosterone': 'CHEBI:28689',
+    'Desmosterol': 'CHEBI:17737',
+    'Desoxycorticosterone': 'CHEBI:16973',
+    'Dihydrotestosterone': 'CHEBI:16330',
+    'Dopamine': 'CHEBI:18243',
+    'GABA': 'CHEBI:16865',
+    'Glutamate': 'CHEBI:16015',
+    'Glycine': 'CHEBI:15428',
+    'LTC4': 'CHEBI:16978',
+    'LTD4': 'CHEBI:28666',
+    'Noradrenaline': 'CHEBI:18357',
+    'PGD2': 'CHEBI:15555',
+    'Testosterone': 'CHEBI:17347',
+}
+# Systems of two metabolites, with no single ChEBI term.
+_CPDB_MIXED_METABOLITES = {'AldosteroneCorticosterone', 'SerotoninDopamin'}
+
+CellPhoneDBMetaboliteInteraction = collections.namedtuple(
+    'CellPhoneDBMetaboliteInteraction',
+    (
+        'metabolite_name',
+        'metabolite_chebi',
+        'protein',
+        'protein_type',
+        'machinery',
+    )
+)
+
+
+def _cpdb_synthetic_metabolite_name(value):
+    """The metabolite name of a synthetic system, e.g. `Adenosine`."""
+
+    m = _CPDB_SYNTHETIC_RE.match(value or '')
+
+    return m.group(1) if m else None
+
+
+def cellphonedb_metabolite_chebi(name, secreted_desc = ''):
+    """The ChEBI term of a metabolite system, if it has a single one."""
+
+    metabolite = _cpdb_synthetic_metabolite_name(name)
+
+    if not metabolite or metabolite in _CPDB_MIXED_METABOLITES:
+
+        return None
+
+    terms = [
+        t for t in re.split(r'[;,\s]+', secreted_desc or '')
+        if _CPDB_CHEBI_RE.match(t)
+    ]
+
+    if terms:
+
+        return terms[0] if len(terms) == 1 else None
+
+    return _CPDB_METABOLITE_CHEBI.get(metabolite)
+
+
+def _cpdb_read_data_csv(key):
+    """Read one ventolab cellphonedb-data CSV as a list of dicts."""
+
+    c = curl.Curl(urls.urls['cellphonedb_data'][key], large = True, silent = False)
+
+    return list(csv.DictReader(c.result)) if c.result is not None else []
+
+
+def _cpdb_complex_map(complex_rows):
+    """`{complex_name: [uniprot, ...]}`, excluding synthetic systems."""
+
+    result = {}
+
+    for row in complex_rows:
+
+        name = row.get('complex_name') or ''
+
+        if not name or '_by' in name:
+
+            continue
+
+        members = [
+            row[f'uniprot_{i}'] for i in range(1, 6) if row.get(f'uniprot_{i}')
+        ]
+
+        if members:
+
+            result[name] = members
+
+    return result
+
+
+def _cpdb_protein_type_map(protein_rows):
+    """`{uniprot: 'receptor'|'transporter'}` from CellPhoneDB's own curation."""
+
+    result = {}
+
+    for row in protein_rows:
+
+        uniprot = row.get('uniprot') or ''
+
+        if not uniprot:
+
+            continue
+
+        if row.get('receptor') == 'TRUE':
+
+            result[uniprot] = 'receptor'
+
+        elif 'Transporter' in (row.get('tags') or ''):
+
+            result[uniprot] = 'transporter'
+
+    return result
+
+
+def cellphonedb_metabolite_interactions(organism = 9606):
+    """
+    Metabolite (non-peptidic) ligand interactions from CellPhoneDB.
+
+    Metabolite ligands are encoded as synthetic `partner_a` systems
+    (`Adenosine_byNT5E_and_SLC29A1`); `partner_b` is the receiving-cell
+    protein or complex (expanded to its UniProt members). Receptor vs.
+    transporter comes from CellPhoneDB's own `protein_input.csv`.
+
+    Args
+        organism (int): NCBI taxonomy ID. CellPhoneDB is human-curated
+            only; any organism other than 9606 yields nothing.
+
+    Returns
+        (list): A list of `CellPhoneDBMetaboliteInteraction` named tuples.
+            Metabolites carry a name and, where resolvable, a ChEBI id;
+            proteins are UniProt accessions with a `protein_type` of
+            `receptor`, `transporter` or `other`.
+    """
+
+    if organism != 9606:
+
+        _log('CellPhoneDB: metabolite interactions are human (9606) only.')
+
+        return []
+
+    interaction_rows = _cpdb_read_data_csv('interactions')
+    complex_rows = _cpdb_read_data_csv('complexes')
+    protein_rows = _cpdb_read_data_csv('proteins')
+
+    complex_map = _cpdb_complex_map(complex_rows)
+    protein_types = _cpdb_protein_type_map(protein_rows)
+    chebi_map = {
+        (row.get('complex_name') or ''):
+            cellphonedb_metabolite_chebi(
+                row.get('complex_name') or '', row.get('secreted_desc') or '',
+            )
+        for row in complex_rows
+    }
+
+    result = []
+
+    for row in interaction_rows:
+
+        if row.get('is_ppi') != 'False':
+
+            continue
+
+        partner_a = row.get('partner_a') or ''
+        metabolite = _cpdb_synthetic_metabolite_name(partner_a)
+
+        if not metabolite:
+
+            continue
+
+        chebi = chebi_map.get(partner_a) or cellphonedb_metabolite_chebi(partner_a)
+
+        partner_b = row.get('partner_b') or ''
+
+        if partner_b in complex_map:
+
+            targets = complex_map[partner_b]
+
+        elif _CPDB_UNIPROT_RE.match(partner_b):
+
+            targets = [partner_b]
+
+        else:
+
+            continue
+
+        machinery = tuple(_CPDB_SYNTHETIC_RE.match(partner_a).group(2).split('_and_'))
+
+        for target in targets:
+
+            result.append(
+                CellPhoneDBMetaboliteInteraction(
+                    metabolite_name = metabolite,
+                    metabolite_chebi = chebi,
+                    protein = target,
+                    protein_type = protein_types.get(target, 'other'),
+                    machinery = machinery,
+                )
+            )
+
+    return result

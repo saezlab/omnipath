@@ -20,14 +20,36 @@
 import csv
 import itertools
 import collections
+import importlib as _importlib
 
 import omnipath_resources.resources.urls as urls
 import omnipath_resources.share.curl as curl
-import omnipath_resources.utils.taxonomy as taxonomy
-import omnipath_resources.utils.mapping as mapping
-import omnipath_resources.internals.intera as intera
 import omnipath_resources.share.session as session
-import omnipath_resources.core.entity as entity
+
+
+class _LazyModule:
+    """Defer a heavy import until first attribute access.
+
+    `omnipath_resources.utils.taxonomy` / `utils.mapping` run fragile live
+    downloads at import time. The lightweight
+    `cellinker_smol_metabolite_interactions` below needs none of them; the
+    other functions trigger the real import on first use.
+    """
+
+    def __init__(self, name):
+        self.__dict__['_name'] = name
+        self.__dict__['_module'] = None
+
+    def __getattr__(self, attr):
+        if self.__dict__['_module'] is None:
+            self.__dict__['_module'] = _importlib.import_module(self.__dict__['_name'])
+        return getattr(self.__dict__['_module'], attr)
+
+
+taxonomy = _LazyModule('omnipath_resources.utils.taxonomy')
+mapping = _LazyModule('omnipath_resources.utils.mapping')
+intera = _LazyModule('omnipath_resources.internals.intera')
+entity = _LazyModule('omnipath_resources.core.entity')
 
 _logger = session.Logger(name = 'cellinker_input')
 _log = _logger._log
@@ -539,3 +561,102 @@ def _cellinker_uniprots(gsymbol, entrez, ncbi_tax_id, complexes = None):
             )
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Lightweight small-molecule (metabolite) ligand -> receptor reader
+#
+# The Cellinker sMOL table already carries `Receptor_uniprot`, so no id
+# mapping (and no `utils.taxonomy`/`utils.mapping`) is needed. Framework-light
+# counterpart of `cellinker_smol_interactions` for the COSMOS PKN builder.
+# ---------------------------------------------------------------------------
+
+_SMOL_ORGANISMS = {9606: 'human', 10090: 'mouse'}
+
+CellinkerSmolMetabolite = collections.namedtuple(
+    'CellinkerSmolMetabolite',
+    (
+        'ligand_pubchem',
+        'ligand_name',
+        'receptor_uniprot',
+        'receptor_symbol',
+        'receptor_location',
+        'pmids',
+        'resources',
+        'type',
+    ),
+)
+
+
+def cellinker_smol_metabolite_interactions(organism = 9606):
+    """
+    Small-molecule (metabolite) ligand - receptor interactions from Cellinker.
+
+    Reads the sMOL table directly: metabolite ligands by PubChem CID, their
+    receptor proteins by the table's own UniProt column (`Receptor_uniprot`),
+    so no identifier mapping is required.
+
+    Args
+        organism (int): NCBI taxonomy ID. Only human (9606) and mouse
+            (10090) are available.
+
+    Returns
+        (list): A list of `CellinkerSmolMetabolite` named tuples.
+    """
+
+    if organism not in _SMOL_ORGANISMS:
+
+        _log(
+            'Cellinker: small molecule interactions are available for human '
+            '(9606) and mouse (10090) only, not `%s`.' % str(organism)
+        )
+
+        return []
+
+    db_names = {'IUPHAR': 'Guide2Pharma', 'CellphoneDB': 'CellPhoneDB'}
+
+    url = urls.urls['cellinker_rescued']['smol'] % _SMOL_ORGANISMS[organism]
+    c = curl.Curl(url, large = True, silent = False)
+
+    if c.result is None:
+
+        _log('Cellinker: failed to download the small molecule table.')
+
+        return []
+
+    result = []
+
+    for r in csv.DictReader(c.result, delimiter = '\t'):
+
+        pubchem = (r.get('ligand_pubchem_cid') or '').strip()
+        receptor_uniprot = (r.get('Receptor_uniprot') or '').strip()
+        receptor_symbol = (r.get('Receptor_symbol') or '').strip()
+
+        if not pubchem or not (receptor_uniprot or receptor_symbol):
+
+            continue
+
+        resources = tuple(
+            db_names.get(db, db)
+            for db in (r.get('Other.DB') or '').split(';')
+            if db.strip()
+        )
+
+        result.append(
+            CellinkerSmolMetabolite(
+                ligand_pubchem = pubchem,
+                ligand_name = (r.get('ligand name') or '').strip(),
+                receptor_uniprot = receptor_uniprot,
+                receptor_symbol = receptor_symbol,
+                receptor_location = (r.get('Receptor_location') or '').strip(),
+                pmids = tuple(
+                    p.strip()
+                    for p in (r.get('pubmed_id') or '').split(';')
+                    if p.strip()
+                ),
+                resources = resources,
+                type = (r.get('Type') or '').strip(),
+            )
+        )
+
+    return result

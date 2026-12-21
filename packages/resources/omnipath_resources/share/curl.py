@@ -1269,9 +1269,11 @@ class Curl(FileOpener):
 
             self.req_headers.append('X-HTTP-Method-Override: GET')
 
+        # Drop unset headers (e.g. a None `user_agent` setting): a None has
+        # no `.encode()` and is not a meaningful header anyway.
         self.curl.setopt(
             self.curl.HTTPHEADER,
-            [h.encode('ascii') for h in self.req_headers]
+            [h.encode('ascii') for h in self.req_headers if h is not None]
         )
 
     def set_resp_headers(self):
