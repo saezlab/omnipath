@@ -210,3 +210,4 @@ class ResourceCv(CvEnum):
     ONCOTREE = ("OM:1727", "OncoTree", "https://oncotree.mskcc.org/")
     ECO = ("OM:1728", "Evidence and Conclusion Ontology", "https://www.evidenceontology.org/")
     SLC = ("OM:1729", "SLC", "https://opendata.cemm.at/gsflab/slcontology/")
+    MIMEDB = ("OM:1730", "MiMeDB", "https://mimedb.org/")

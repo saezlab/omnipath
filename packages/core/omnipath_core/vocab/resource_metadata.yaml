@@ -2073,6 +2073,29 @@
     },
     "input_module_url": "https://github.com/saezlab/omnipath/blob/main/packages/resources/omnipath_resources/inputs_v2/metatlas.py"
   },
+  "mimedb": {
+    "display_name": "MiMeDB",
+    "short": "MiMeDB",
+    "full_name": "MiMeDB",
+    "synonyms": [],
+    "description": "Microbe-metabolite links and microbial biochemical reactions with their enzymes.",
+    "tags": [
+      "metabolism",
+      "microbe_metabolite",
+      "biochemical_reactions",
+      "literature_curated",
+      "experimental",
+      "computationally_predicted"
+    ],
+    "website": "https://mimedb.org/",
+    "license": "Creative Commons Attribution-NonCommercial 4.0 International license",
+    "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "license_use": {
+      "academic": "allowed",
+      "commercial": "not_allowed"
+    },
+    "input_module_url": "https://github.com/saezlab/omnipath/blob/main/packages/resources/omnipath_resources/inputs_v2/mimedb.py"
+  },
   "mimp": {
     "display_name": "MIMP",
     "short": "MIMP",

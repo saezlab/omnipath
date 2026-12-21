@@ -119,6 +119,11 @@
     "dimension": "content",
     "description": "Chemical constituents of foods and their measurements."
   },
+  "microbe_metabolite": {
+    "label": "Microbe-metabolite associations",
+    "dimension": "content",
+    "description": "Links between microorganisms and the metabolites they produce, consume or transform."
+  },
   "literature_mentions": {
     "label": "Literature mentions",
     "dimension": "content",
