@@ -45,7 +45,6 @@ config = ResourceConfig(
     knowledge_origin = (
         KnowledgeOrigin.LITERATURE_CURATED,
         KnowledgeOrigin.EXPERIMENTAL,
-        KnowledgeOrigin.COMPUTATIONALLY_PREDICTED,
     ),
     summary = (
         'Microbe-metabolite links and microbial biochemical reactions '

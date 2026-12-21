@@ -15,6 +15,7 @@ import itertools
 from operator import itemgetter
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from omnipath_resources.inputs_v2.parsers._mariadb_dump import mariadb_to_sqlite
@@ -24,6 +25,15 @@ from omnipath_resources.share.downloads import get_data_dir
 
 # Path of a local dump to use in place of the downloaded one.
 DUMP_ENV = 'OMNIPATH_MIMEDB_SQL'
+
+# Sources that `reviewed_only` leaves out. The VMH relationships only say that a
+# metabolite is in the genome-scale model of a microbe. Many RHEA reactions
+# lack participants, and the RHEA relationships look derived from them.
+_EXCLUDED_SOURCES = frozenset({'VMH', 'RHEA'})
+
+# Mark of some activities, such as `Production (export) (-)`. MiMeDB doesn't
+# explain it. It may mean that the activity was not observed.
+_ACTIVITY_MARK = '(-)'
 
 
 # The `*_export` columns are for filtering, they are not part of the output.
@@ -76,14 +86,20 @@ _METABOLISMS = """
 # The two ways from a citation to a relationship.
 _CITATION_ROUTES = {
     'relationship': """
-        SELECT f.referencer_id AS relationship_id, {columns}
+        SELECT
+            f.referencer_id AS relationship_id,
+            NULL AS metabolism_id,
+            {columns}
         FROM {referencings} f
         JOIN {cited} c ON c.id = f.{cited_id}
         WHERE f.referencer_type = 'MicrobeMetaboliteRelationship'
         ORDER BY f.referencer_id, c.id
     """,
     'metabolism': """
-        SELECT s.microbe_metabolite_link_id AS relationship_id, {columns}
+        SELECT
+            s.microbe_metabolite_link_id AS relationship_id,
+            s.id AS metabolism_id,
+            {columns}
         FROM {referencings} f
         JOIN metabolisms s ON s.id = f.referencer_id
         JOIN {cited} c ON c.id = f.{cited_id}
@@ -192,13 +208,15 @@ def _raw_microbe_metabolite(
     opener: Any,
     force_refresh: bool = False,
     exported_only: bool = True,
+    reviewed_only: bool = True,
     max_records: int | None = None,
     **_kwargs: Any
 ) -> Generator[dict[str, Any], None, None]:
     """
     Microbe-metabolite relationships from MiMeDB, one record for each.
 
-    Values are passed through as they are in the database.
+    Values are passed through as they are in the database, except for the
+    activities that `reviewed_only` removes.
 
     `metabolism_ids`, `metabolism_activities` and `metabolism_comments` are
     aligned: they have the same length, with `None` where a value is missing.
@@ -225,6 +243,12 @@ def _raw_microbe_metabolite(
         force_refresh: Convert the dump again, even if it's already converted.
         exported_only: Keep only the relationships where MiMeDB exports both
             the metabolite and the microbe.
+        reviewed_only: Leave out the relationships from VMH and RHEA, and the
+            activities with the mark "(-)", together with their ids, comments
+            and citations. A relationship is dropped if it had only such
+            activities. `metabolism` becomes `None` if it repeats a removed
+            activity, because it doesn't show the mark. MiMeDB does export
+            all of these, leaving them out is our choice.
         max_records: Stop after this many records.
 
     Yields:
@@ -232,7 +256,11 @@ def _raw_microbe_metabolite(
     """
 
     yield from itertools.islice(
-        _relationships(_sqlite_path(opener, force_refresh), exported_only),
+        _relationships(
+            _sqlite_path(opener, force_refresh),
+            exported_only,
+            reviewed_only,
+        ),
         max_records,
     )
 
@@ -241,6 +269,7 @@ def _raw_reactions(
     opener: Any,
     force_refresh: bool = False,
     exported_only: bool = True,
+    reviewed_only: bool = True,
     max_records: int | None = None,
     **_kwargs: Any
 ) -> Generator[dict[str, Any], None, None]:
@@ -262,6 +291,10 @@ def _raw_reactions(
             if it exports all of their participants too. Enzymes of microbes
             that it doesn't export are kept, but their `microbe_*` fields are
             `None`.
+        reviewed_only: Leave out the reactions from VMH and RHEA, and those
+            from PathBank that clearly lack participants: all of them are on
+            one side, or an element other than hydrogen is. MiMeDB does
+            export all of these, leaving them out is our choice.
         max_records: Stop after this many records.
 
     Yields:
@@ -269,7 +302,11 @@ def _raw_reactions(
     """
 
     yield from itertools.islice(
-        _reactions(_sqlite_path(opener, force_refresh), exported_only),
+        _reactions(
+            _sqlite_path(opener, force_refresh),
+            exported_only,
+            reviewed_only,
+        ),
         max_records,
     )
 
@@ -299,6 +336,7 @@ def _sqlite_path(opener: Any, force_refresh: bool = False) -> Path:
 def _relationships(
     sqlite_path: Path,
     exported_only: bool = True,
+    reviewed_only: bool = True,
 ) -> Generator[dict[str, Any], None, None]:
     """
     Relationships from the SQLite database, see `_raw_microbe_metabolite`.
@@ -328,7 +366,27 @@ def _relationships(
 
             continue
 
+        if reviewed_only and record['source'] in _EXCLUDED_SOURCES:
+
+            continue
+
         metabolisms = nested['metabolisms']
+        removed = set()
+
+        if reviewed_only:
+
+            metabolisms, marked = _split_marked(metabolisms)
+
+            if marked and not any(
+                _has_text(m['metabolism_activity'])
+                for m in metabolisms
+            ):
+
+                continue
+
+            removed = {m['id'] for m in marked}
+            _remove_marked_activity(record, metabolisms, marked)
+
         record['metabolism_ids'] = [m['id'] for m in metabolisms]
         record['metabolism_activities'] = [
             m['metabolism_activity']
@@ -338,7 +396,15 @@ def _relationships(
 
         for route in _CITATION_ROUTES:
 
-            articles = _article_fields(nested[route, 'articles'])
+            cited = {
+                kind: [
+                    row
+                    for row in nested[route, kind]
+                    if row.pop('metabolism_id') not in removed
+                ]
+                for kind in _CITED
+            }
+            articles = _article_fields(cited['articles'])
 
             for field, values in articles.items():
 
@@ -346,7 +412,7 @@ def _relationships(
 
             for kind in ('textbooks', 'external_links'):
 
-                record[f'{route}_{kind}'] = _unique(nested[route, kind])
+                record[f'{route}_{kind}'] = _unique(cited[kind])
 
         yield record
 
@@ -354,6 +420,7 @@ def _relationships(
 def _reactions(
     sqlite_path: Path,
     exported_only: bool = True,
+    reviewed_only: bool = True,
 ) -> Generator[dict[str, Any], None, None]:
     """
     Reactions from the SQLite database, see `_raw_reactions`.
@@ -382,6 +449,10 @@ def _reactions(
 
             continue
 
+        if reviewed_only and not _keep_reaction(record, participants):
+
+            continue
+
         enzymes = _usable_enzymes(nested['enzymes'], exported_only)
 
         if not enzymes:
@@ -392,6 +463,95 @@ def _reactions(
         record['enzymes'] = enzymes
 
         yield record
+
+
+def _split_marked(
+    metabolisms: Iterable[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Metabolisms without and with the mark "(-)" in their activity.
+    """
+
+    result = ([], [])
+
+    for metabolism in metabolisms:
+
+        activity = metabolism['metabolism_activity'] or ''
+        result[_ACTIVITY_MARK in activity].append(metabolism)
+
+    return result
+
+
+def _remove_marked_activity(
+    record: dict[str, Any],
+    kept: Iterable[dict[str, Any]],
+    marked: Iterable[dict[str, Any]],
+) -> None:
+    """
+    Removes the activity of a relationship if only a marked one supports it.
+
+    The `metabolism` of a relationship repeats one of its activities, but
+    without the mark, so it can say the opposite of the marked activity.
+    """
+
+    unmarked = {
+        m['metabolism_activity'].replace(_ACTIVITY_MARK, '').strip()
+        for m in marked
+    }
+    unmarked -= {m['metabolism_activity'] for m in kept}
+
+    if record['metabolism'] in unmarked:
+
+        record['metabolism'] = None
+
+
+def _keep_reaction(
+    record: dict[str, Any],
+    participants: Iterable[dict[str, Any]],
+) -> bool:
+    """
+    Whether `reviewed_only` keeps a reaction, see `_raw_reactions`.
+    """
+
+    if record['source'] in _EXCLUDED_SOURCES:
+
+        return False
+
+    return record['source'] != 'PathBank' or _same_elements(participants)
+
+
+def _same_elements(participants: Iterable[dict[str, Any]]) -> bool:
+    """
+    Whether both sides of a reaction exist and have the same elements.
+
+    Without stoichiometry this is all that can be compared, so a missing
+    participant is not always found. Hydrogen is ignored, because protons are
+    often left out. If a formula is missing, the elements are not compared.
+    """
+
+    sides = [
+        [p['formula'] for p in participants if role in (p['role'] or '')]
+        for role in ('precursor', 'product')
+    ]
+
+    if not all(sides):
+
+        return False
+
+    if not all(_has_text(formula) for side in sides for formula in side):
+
+        return True
+
+    left, right = (
+        {
+            element
+            for formula in side
+            for element in re.findall('[A-Z][a-z]?', formula)
+        }
+        for side in sides
+    )
+
+    return left - {'H'} == right - {'H'}
 
 
 def _usable_enzymes(

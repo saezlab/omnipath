@@ -2084,8 +2084,7 @@
       "microbe_metabolite",
       "biochemical_reactions",
       "literature_curated",
-      "experimental",
-      "computationally_predicted"
+      "experimental"
     ],
     "website": "https://mimedb.org/",
     "license": "Creative Commons Attribution-NonCommercial 4.0 International license",

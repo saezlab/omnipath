@@ -544,6 +544,204 @@ def test_metabolisms_stay_aligned(parse):
     assert second['metabolism_pmids'] == []
 
 
+@pytest.mark.parametrize(
+    'source, kept',
+    [
+        ('VMH', False),
+        ('RHEA', False),
+        ('NPAtlas', True),
+        ('YMDB', True),
+        (None, True),
+    ],
+)
+def test_excluded_sources(parse, source, kept):
+
+    # The link type doesn't matter: NPAtlas has the same one as VMH.
+    link = relationship(
+        1,
+        source = source,
+        link_type = 'Metabolic reconstruction',
+        carbon_source = 1,
+    )
+    reaction = reaction_tables()
+    reaction['reactions'][0]['source'] = source
+    cases = (
+        (
+            mimedb._raw_microbe_metabolite,
+            {'microbe_metabolite_relationships': [link]},
+        ),
+        (mimedb._raw_reactions, reaction),
+    )
+
+    for parser, tables in cases:
+
+        assert len(parse(parser, tables)) == kept
+        assert len(parse(parser, tables, reviewed_only = False)) == 1
+        # The two options don't depend on each other.
+        assert len(parse(parser, tables, exported_only = False)) == kept
+
+
+PRODUCTION = 'Production (export)'
+CONSUMPTION = 'Consumption (import)'
+
+
+@pytest.mark.parametrize(
+    'metabolism, activities, expected',
+    [
+        # Only marked: no record. An empty activity doesn't help.
+        (PRODUCTION, (f'{PRODUCTION} (-)',), None),
+        (None, (f'{PRODUCTION} (-)', f'{CONSUMPTION} (-)'), None),
+        (None, (f'{PRODUCTION} (-)', None, ' '), None),
+        # The scalar value repeats the removed one, so it goes too.
+        (CONSUMPTION, (f'{CONSUMPTION} (-)', PRODUCTION), (None, [2])),
+        (PRODUCTION, (f'{CONSUMPTION} (-)', PRODUCTION), (PRODUCTION, [2])),
+        (None, (PRODUCTION, f'{CONSUMPTION} (-)'), (None, [1])),
+        # The same activity is there with and without the mark.
+        (PRODUCTION, (f'{PRODUCTION} (-)', PRODUCTION), (PRODUCTION, [2])),
+        # Nothing is marked.
+        (CONSUMPTION, (PRODUCTION, None), (CONSUMPTION, [1, 2])),
+        (PRODUCTION, (), (PRODUCTION, [])),
+    ],
+)
+def test_marked_activities(parse, metabolism, activities, expected):
+
+    tables = {
+        'microbe_metabolite_relationships': [
+            relationship(7, metabolism = metabolism),
+        ],
+        'metabolisms': [
+            {
+                'id': i,
+                'microbe_metabolite_link_id': 7,
+                'metabolism_activity': activity,
+                'comment': f'c{i}',
+            }
+            for i, activity in enumerate(activities, 1)
+        ],
+    }
+
+    records = parse(mimedb._raw_microbe_metabolite, tables)
+
+    if expected is None:
+
+        assert records == []
+
+    else:
+
+        record, = records
+        scalar, ids = expected
+        assert record['metabolism'] == scalar
+        assert record['metabolism_ids'] == ids
+        assert record['metabolism_comments'] == [f'c{i}' for i in ids]
+        assert record['metabolism_activities'] == [
+            activities[i - 1]
+            for i in ids
+        ]
+
+    record, = parse(
+        mimedb._raw_microbe_metabolite,
+        tables,
+        reviewed_only = False,
+    )
+    assert record['metabolism'] == metabolism
+    assert record['metabolism_activities'] == list(activities)
+
+
+def test_citations_of_marked_activities(parse):
+
+    tables = {
+        'microbe_metabolite_relationships': [relationship(7)],
+        'metabolisms': [
+            {
+                'id': 1,
+                'microbe_metabolite_link_id': 7,
+                'metabolism_activity': PRODUCTION,
+            },
+            {
+                'id': 2,
+                'microbe_metabolite_link_id': 7,
+                'metabolism_activity': f'{CONSUMPTION} (-)',
+            },
+        ],
+        'cite_this_articles': [
+            {'id': i, 'pubmed_id': 10 + i}
+            for i in (1, 2, 3)
+        ],
+        # Article 1 is cited by both, 2 only by the marked activity.
+        'cite_this_article_referencings': citing(
+            'article_id',
+            (1, 'Metabolism', 1),
+            (1, 'Metabolism', 2),
+            (2, 'Metabolism', 2),
+            (3, DIRECT, 7),
+        ),
+        'cite_this_textbooks': [{'id': 1, 'title': 'Book'}],
+        'cite_this_textbook_referencings': citing(
+            'textbook_id',
+            (1, 'Metabolism', 2),
+        ),
+    }
+
+    record, = parse(mimedb._raw_microbe_metabolite, tables)
+    assert record['relationship_pmids'] == [13]
+    assert record['metabolism_pmids'] == [11]
+    assert record['metabolism_textbooks'] == []
+
+    record, = parse(
+        mimedb._raw_microbe_metabolite,
+        tables,
+        reviewed_only = False,
+    )
+    assert record['relationship_pmids'] == [13]
+    assert record['metabolism_pmids'] == [11, 12]
+    assert len(record['metabolism_textbooks']) == 1
+
+
+@pytest.mark.parametrize(
+    'left, right, complete',
+    [
+        (('C6H12O6',), ('C2H6O', 'CO2'), True),
+        # One side only.
+        ((), ('H2O',), False),
+        (('H2O',), (), False),
+        # An element on one side only, in either direction.
+        (('C3H7NO2S', 'C10H16N5O13P3'), ('C10H14N5O7P', 'P2H4O7'), False),
+        (('H2O',), ('C2H6O',), False),
+        # Hydrogen is ignored.
+        (('C3H4O3',), ('C3O3',), True),
+        # C and Cl, and N and Na, are different elements.
+        (('CO',), ('ClO',), False),
+        (('NO',), ('NaO',), False),
+        # A formula is missing, so the elements can't be compared.
+        (('C6H12O6',), ('H2O', None), True),
+        (('C6H12O6', ''), ('H2O',), True),
+    ],
+)
+def test_incomplete_reactions(parse, left, right, complete):
+
+    formulas = (*left, *right)
+    roles = ('precursor',) * len(left) + ('product',) * len(right)
+    tables = reaction_tables(range(100, 100 + len(formulas)))
+    tables['metabolites'] = [
+        {'id': i, 'export': 1, 'moldb_formula': formula}
+        for i, formula in enumerate(formulas, 100)
+    ]
+
+    for row, role in zip(tables['reaction_metabolites'], roles):
+
+        row['metabolite_role'] = role
+
+    # Only PathBank reactions are checked.
+    for source, kept in (('PathBank', complete), ('PMID: 1', True)):
+
+        tables['reactions'][0]['source'] = source
+
+        assert len(parse(mimedb._raw_reactions, tables)) == kept
+        assert len(
+            parse(mimedb._raw_reactions, tables, reviewed_only = False)
+        ) == 1
+
+
 def test_citation_routes_and_identifiers(parse):
 
     def article(id_, pubmed_id, doi):
